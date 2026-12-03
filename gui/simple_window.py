@@ -8,21 +8,26 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QFont
+from PySide6.QtGui import QAction, QDesktopServices, QFont
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QFileDialog,
     QFrame,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
+    QMenuBar,
     QProgressBar,
     QPushButton,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
+from core.changelog import CHANGELOG
 from core.exporters import to_ass, to_sbv, to_srt, to_ttml, to_vegas_csv
 from core.logging_setup import get_logger, log_file
 from core.translator import TARGET_LANGUAGES, download_language, is_language_installed
@@ -43,21 +48,21 @@ MIN_DURATION = 0.3
 MAX_DURATION = 4.0
 
 # Opciones de palabras por subtítulo: (max_words, max_lines, etiqueta).
+# max_words == 0 indica "Personalizar" (usa el valor del spinbox).
 WORD_OPTIONS = [
     (1, 1, "1 palabra"),
     (2, 1, "2 palabras"),
     (3, 1, "3 palabras"),
     (4, 1, "4 palabras"),
     (5, 1, "5 palabras"),
-    (3, 2, "3 palabras en 2 líneas"),
-    (4, 2, "4 palabras en 2 líneas"),
-    (5, 2, "5 palabras en 2 líneas"),
+    (0, 1, "Personalizar..."),
 ]
 
 # Opciones de traducción (key, etiqueta).
 TRANSLATE_OPTIONS = [
     ("original", "Mantener original"),
     ("en", "Inglés"),
+    ("es", "Español"),
     ("ja", "Japonés"),
     ("zh", "Chino"),
     ("fr", "Francés"),
@@ -85,11 +90,19 @@ QUALITY_OPTIONS = [
     ),
     (
         "max",
+        "Calidad",
+        8,
+        8,
+        [0.0, 0.2, 0.4, 0.6, 0.8, 1.0],
+        "Alta precisión en una sola pasada.",
+    ),
+    (
+        "ultra",
         "Máxima calidad",
         8,
         8,
         [0.0, 0.2, 0.4, 0.6, 0.8, 1.0],
-        "Más preciso, pero más lento (recomendado si el audio es difícil).",
+        "Varias pasadas y audio ralentizado para el mejor resultado (mucho más lento).",
     ),
 ]
 
@@ -192,7 +205,7 @@ def _build_qss(theme: dict) -> str:
     return f"""
     QWidget {{ background: {theme['bg']}; color: {theme['fg']}; }}
     QLabel {{ background: transparent; }}
-    QLineEdit, QComboBox {{
+    QLineEdit, QComboBox, QSpinBox {{
         background: {theme['input_bg']}; color: {theme['input_fg']};
         border: 1px solid {theme['border']}; border-radius: 4px; padding: 4px 6px;
     }}
@@ -204,11 +217,29 @@ def _build_qss(theme: dict) -> str:
     QPushButton:hover {{ border-color: {theme['accent']}; }}
     QPushButton:disabled {{ color: {theme['muted2']}; }}
     QProgressBar {{
-        border: 1px solid {theme['border']}; border-radius: 4px;
-        background: {theme['panel']}; text-align: center;
+        border: none; border-radius: 3px;
+        background: {theme['panel']}; text-align: center; min-height: 12px;
     }}
-    QProgressBar::chunk {{ background: {theme['accent']}; border-radius: 4px; }}
-    QFrame {{ background: {theme['panel']}; }}
+    QProgressBar::chunk {{ background: {theme['accent']}; border-radius: 3px; }}
+    QFrame {{ background: transparent; }}
+    QGroupBox {{
+        border: 1px solid {theme['border']}; border-radius: 6px;
+        margin-top: 10px; padding-top: 6px;
+        font-weight: bold;
+    }}
+    QGroupBox::title {{
+        subcontrol-origin: margin; subcontrol-position: top left;
+        left: 10px; padding: 0 4px; color: {theme['muted']};
+    }}
+    QMenuBar {{ background: transparent; color: {theme['fg']}; }}
+    QMenuBar::item {{ background: transparent; padding: 4px 8px; }}
+    QMenuBar::item:selected {{ background: {theme['btn_bg']}; }}
+    QMenu {{
+        background: {theme['panel']}; color: {theme['fg']};
+        border: 1px solid {theme['border']}; min-width: 220px;
+    }}
+    QMenu::item {{ padding: 8px 22px; }}
+    QMenu::item:selected {{ background: {theme['btn_bg']}; }}
     """
 
 
@@ -322,38 +353,13 @@ class SimpleWindow(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(28, 28, 28, 28)
+        root.setContentsMargins(20, 12, 20, 12)
         root.setSpacing(10)
 
-        # Banner de actualización (oculto por defecto)
-        self.update_frame = QFrame()
-        self.update_frame.setVisible(False)
-        self.update_frame.setStyleSheet(
-            "QFrame { background: #1f3a2b; border: 1px solid #2f6b45; border-radius: 6px; }"
-            "QLabel { color: #dff5e6; }"
-        )
-        uf_outer = QVBoxLayout(self.update_frame)
-        uf_outer.setContentsMargins(10, 6, 10, 6)
-        uf_outer.setSpacing(6)
-        uf = QHBoxLayout()
-        uf.setContentsMargins(0, 0, 0, 0)
-        self.update_label = QLabel("Hay una actualización disponible.")
-        self.update_label.setWordWrap(True)
-        uf.addWidget(self.update_label, 1)
-        self.changelog_btn = QPushButton("Ver cambios")
-        self.changelog_btn.clicked.connect(self._show_changelog)
-        uf.addWidget(self.changelog_btn)
-        self.update_btn = QPushButton("Actualizar")
-        self.update_btn.clicked.connect(self._download_and_apply_update)
-        uf.addWidget(self.update_btn)
-        uf_outer.addLayout(uf)
-        self.update_progress = QProgressBar()
-        self.update_progress.setVisible(False)
-        self.update_progress.setTextVisible(True)
-        self.update_progress.setFixedHeight(14)
-        uf_outer.addWidget(self.update_progress)
-        root.addWidget(self.update_frame)
+        # --- Menú ---
+        self._build_menu(root)
 
+        # --- Título ---
         title = QLabel("Subtítulos automáticos")
         title.setFont(QFont("Segoe UI", 20, QFont.Bold))
         title.setAlignment(Qt.AlignCenter)
@@ -365,66 +371,98 @@ class SimpleWindow(QWidget):
         self.subtitle_label.setStyleSheet("color: #888;")
         root.addWidget(self.subtitle_label)
 
-        root.addSpacing(4)
+        # --- Banner de actualización ---
+        self.update_frame = QFrame()
+        self.update_frame.setVisible(False)
+        uf_outer = QVBoxLayout(self.update_frame)
+        uf_outer.setContentsMargins(12, 8, 12, 8)
+        uf_outer.setSpacing(6)
+        uf = QHBoxLayout()
+        uf.setContentsMargins(0, 0, 0, 0)
+        self.update_label = QLabel("Hay una actualización disponible.")
+        self.update_label.setWordWrap(True)
+        uf.addWidget(self.update_label, 1)
+        self.changelog_btn = QPushButton("Ver cambios")
+        self.changelog_btn.setFlat(True)
+        self.changelog_btn.clicked.connect(self._show_changelog)
+        uf.addWidget(self.changelog_btn)
+        self.update_btn = QPushButton("Actualizar")
+        self.update_btn.clicked.connect(self._download_and_apply_update)
+        uf.addWidget(self.update_btn)
+        uf_outer.addLayout(uf)
+        self.update_progress = QProgressBar()
+        self.update_progress.setVisible(False)
+        self.update_progress.setTextVisible(True)
+        self.update_progress.setFixedHeight(12)
+        uf_outer.addWidget(self.update_progress)
+        root.addWidget(self.update_frame)
 
-        self.open_btn = QPushButton("📁  Seleccionar audio / video")
-        self.open_btn.setMinimumHeight(44)
+        # --- Sección: Archivo ---
+        file_group = QGroupBox("Archivo")
+        fg = QVBoxLayout(file_group)
+        fg.setSpacing(8)
+        self.open_btn = QPushButton("Seleccionar audio / video")
+        self.open_btn.setMinimumHeight(40)
         self.open_btn.clicked.connect(self._open_file)
-        root.addWidget(self.open_btn)
-
-        self.file_label = QLabel("")
+        fg.addWidget(self.open_btn)
+        self.file_label = QLabel("Arrastra un archivo aquí o usa el botón")
         self.file_label.setAlignment(Qt.AlignCenter)
         self.file_label.setWordWrap(True)
-        self.file_label.setStyleSheet("color: #bbb;")
-        root.addWidget(self.file_label)
+        self.file_label.setStyleSheet("color: #888;")
+        fg.addWidget(self.file_label)
+        root.addWidget(file_group)
 
-        # Palabras por línea
+        # --- Sección: Subtítulos ---
+        sub_group = QGroupBox("Subtítulos")
+        sg = QVBoxLayout(sub_group)
+        sg.setSpacing(8)
+
         words_row = QHBoxLayout()
         self.words_label = QLabel("Palabras por línea:")
-        self.words_label.setStyleSheet("color: #ddd;")
         words_row.addWidget(self.words_label)
         self.words_combo = QComboBox()
         self.words_combo.addItems([opt[2] for opt in WORD_OPTIONS])
         self.words_combo.setCurrentIndex(2)  # 3 palabras por defecto
         self.words_combo.currentIndexChanged.connect(self._save_prefs)
+        self.words_combo.currentIndexChanged.connect(self._on_words_option_changed)
         words_row.addWidget(self.words_combo, 1)
-        root.addLayout(words_row)
+        self.custom_words_spin = QSpinBox()
+        self.custom_words_spin.setRange(1, 30)
+        self.custom_words_spin.setValue(6)
+        self.custom_words_spin.setVisible(False)
+        self.custom_words_spin.valueChanged.connect(self._save_prefs)
+        words_row.addWidget(self.custom_words_spin)
+        sg.addLayout(words_row)
 
-        # Traducción
         tr_row = QHBoxLayout()
         self.tr_label = QLabel("Traducir:")
-        self.tr_label.setStyleSheet("color: #ddd;")
         tr_row.addWidget(self.tr_label)
         self.translate_combo = QComboBox()
         self._refresh_translate_combo()
         self.translate_combo.setCurrentIndex(0)  # Mantener original
         self.translate_combo.currentIndexChanged.connect(self._save_prefs)
         tr_row.addWidget(self.translate_combo, 1)
-        root.addLayout(tr_row)
+        sg.addLayout(tr_row)
 
-        # Calidad / velocidad
         q_row = QHBoxLayout()
         self.q_label = QLabel("Calidad:")
-        self.q_label.setStyleSheet("color: #ddd;")
         q_row.addWidget(self.q_label)
         self.quality_combo = QComboBox()
         self.quality_combo.addItems([opt[1] for opt in QUALITY_OPTIONS])
-        self.quality_combo.setCurrentIndex(2)  # Máxima calidad por defecto (como antes)
+        self.quality_combo.setCurrentIndex(2)  # Calidad por defecto
         self.quality_combo.currentIndexChanged.connect(self._save_prefs)
         self.quality_combo.currentIndexChanged.connect(self._update_quality_desc)
         q_row.addWidget(self.quality_combo, 1)
-        root.addLayout(q_row)
+        sg.addLayout(q_row)
 
         self.quality_desc = QLabel("")
         self.quality_desc.setWordWrap(True)
         self.quality_desc.setStyleSheet("color: #999; font-size: 11px;")
-        root.addWidget(self.quality_desc)
+        sg.addWidget(self.quality_desc)
         self._update_quality_desc()
 
-        # Formato de salida
         fmt_row = QHBoxLayout()
         self.fmt_label = QLabel("Formato:")
-        self.fmt_label.setStyleSheet("color: #ddd;")
         fmt_row.addWidget(self.fmt_label)
         self.format_combo = QComboBox()
         for fmt in FORMATS:
@@ -433,16 +471,18 @@ class SimpleWindow(QWidget):
         self.format_combo.currentIndexChanged.connect(self._save_prefs)
         self.format_combo.currentIndexChanged.connect(self._update_format_desc)
         fmt_row.addWidget(self.format_combo, 1)
-        root.addLayout(fmt_row)
+        sg.addLayout(fmt_row)
 
-        # Mini leyenda (descripción del formato seleccionado)
         self.format_desc = QLabel("")
         self.format_desc.setWordWrap(True)
         self.format_desc.setStyleSheet("color: #999; font-size: 11px;")
-        root.addWidget(self.format_desc)
+        sg.addWidget(self.format_desc)
         self._update_format_desc()
 
-        self.transcribe_btn = QPushButton("🎙️  Transcribir")
+        root.addWidget(sub_group)
+
+        # --- Transcribir ---
+        self.transcribe_btn = QPushButton("📝  Transcribir")
         self.transcribe_btn.setMinimumHeight(44)
         self.transcribe_btn.setEnabled(False)
         self.transcribe_btn.clicked.connect(self._transcribe)
@@ -458,76 +498,38 @@ class SimpleWindow(QWidget):
         self.status_label.setStyleSheet("color: #5bd3ff;")
         root.addWidget(self.status_label)
 
-        # Resultado (oculto hasta terminar)
+        # --- Resultado ---
         self.result_frame = QFrame()
         self.result_frame.setFrameShape(QFrame.StyledPanel)
         self.result_frame.setVisible(False)
         result_layout = QVBoxLayout(self.result_frame)
-
         self.done_label = QLabel("✅  ¡Listo! Tu archivo:")
         self.done_label.setFont(QFont("Segoe UI", 11, QFont.Bold))
         result_layout.addWidget(self.done_label)
-
         self.path_edit = QLineEdit()
         self.path_edit.setReadOnly(True)
         result_layout.addWidget(self.path_edit)
-
         buttons = QHBoxLayout()
         self.open_folder_btn = QPushButton("Abrir carpeta")
         self.open_folder_btn.clicked.connect(self._open_folder)
         buttons.addWidget(self.open_folder_btn)
-
         self.copy_btn = QPushButton("Copiar ruta")
         self.copy_btn.clicked.connect(self._copy_path)
         buttons.addWidget(self.copy_btn)
-
         self.save_as_btn = QPushButton("Guardar como...")
         self.save_as_btn.clicked.connect(self._save_as_again)
         buttons.addWidget(self.save_as_btn)
-
         result_layout.addLayout(buttons)
         root.addWidget(self.result_frame)
 
         root.addStretch(1)
 
+        # --- Barra inferior ---
         bottom = QHBoxLayout()
         self.version_label = QLabel(f"v{APP_VERSION}")
-        self.version_label.setStyleSheet("color: #666; font-size: 11px;")
+        self.version_label.setStyleSheet("color: #888; font-size: 11px;")
         bottom.addWidget(self.version_label)
-
-        self.check_updates_btn = QPushButton("Buscar actualizaciones")
-        self.check_updates_btn.setFlat(True)
-        self.check_updates_btn.setCursor(Qt.PointingHandCursor)
-        self.check_updates_btn.setStyleSheet(
-            "QPushButton { color: #888; font-size: 11px; padding: 2px 6px; }"
-            "QPushButton:hover { color: #bbb; }"
-            "QPushButton:disabled { color: #555; }"
-        )
-        self.check_updates_btn.clicked.connect(self._manual_check_updates)
-        bottom.addWidget(self.check_updates_btn)
-
-        self.theme_btn = QPushButton()
-        self.theme_btn.setFlat(True)
-        self.theme_btn.setCursor(Qt.PointingHandCursor)
-        self.theme_btn.setStyleSheet(
-            "QPushButton { color: #888; font-size: 11px; padding: 2px 6px; }"
-            "QPushButton:hover { color: #bbb; }"
-        )
-        self.theme_btn.clicked.connect(self._toggle_theme)
-        bottom.addWidget(self.theme_btn)
-
-        self.log_btn = QPushButton("Log")
-        self.log_btn.setFlat(True)
-        self.log_btn.setCursor(Qt.PointingHandCursor)
-        self.log_btn.setStyleSheet(
-            "QPushButton { color: #888; font-size: 11px; padding: 2px 6px; }"
-            "QPushButton:hover { color: #bbb; }"
-        )
-        self.log_btn.clicked.connect(self._open_log)
-        bottom.addWidget(self.log_btn)
-
         bottom.addStretch(1)
-
         self.credit_label = QLabel(
             '<a href="https://linktr.ee/maskuku" style="color:#888; text-decoration:none;">creado por masku</a>'
         )
@@ -535,6 +537,43 @@ class SimpleWindow(QWidget):
         self.credit_label.setStyleSheet("font-size: 11px;")
         bottom.addWidget(self.credit_label)
         root.addLayout(bottom)
+
+    def _build_menu(self, root) -> None:
+        menubar = QMenuBar()
+        menubar.setNativeMenuBar(False)
+
+        file_menu = menubar.addMenu("Archivo")
+        act_open = QAction("Seleccionar audio/video", self)
+        act_open.triggered.connect(self._open_file)
+        file_menu.addAction(act_open)
+        act_quit = QAction("Salir", self)
+        act_quit.triggered.connect(self.close)
+        file_menu.addAction(act_quit)
+
+        tools_menu = menubar.addMenu("Herramientas")
+        act_check = QAction("Buscar actualizaciones", self)
+        act_check.triggered.connect(self._manual_check_updates)
+        tools_menu.addAction(act_check)
+        act_notes = QAction("Notas del parche", self)
+        act_notes.triggered.connect(self._show_patch_notes)
+        tools_menu.addAction(act_notes)
+        act_log = QAction("Abrir log", self)
+        act_log.triggered.connect(self._open_log)
+        tools_menu.addAction(act_log)
+        act_clear_log = QAction("Limpiar log", self)
+        act_clear_log.triggered.connect(self._clear_log)
+        tools_menu.addAction(act_clear_log)
+        tools_menu.addSeparator()
+        self.theme_action = QAction("Modo claro", self)
+        self.theme_action.triggered.connect(self._toggle_theme)
+        tools_menu.addAction(self.theme_action)
+
+        help_menu = menubar.addMenu("Ayuda")
+        act_how = QAction("Cómo funciona", self)
+        act_how.triggered.connect(self._show_how_it_works)
+        help_menu.addAction(act_how)
+
+        root.addWidget(menubar)
 
     # ------------------------------------------------------------------
     # Tema
@@ -547,7 +586,8 @@ class SimpleWindow(QWidget):
     def _apply_theme(self) -> None:
         theme = THEMES[self._theme_name]
         self.setStyleSheet(_build_qss(theme))
-        self.theme_btn.setText("Modo claro" if self._theme_name == "dark" else "Modo oscuro")
+        if hasattr(self, "theme_action"):
+            self.theme_action.setText("Modo claro" if self._theme_name == "dark" else "Modo oscuro")
         # Actualizar estilos inline para que respeten el tema
         muted = theme["muted"]
         muted2 = theme["muted2"]
@@ -563,32 +603,10 @@ class SimpleWindow(QWidget):
             self.status_label.setStyleSheet(f"color: {accent};")
         if hasattr(self, "version_label"):
             self.version_label.setStyleSheet(f"color: {muted2}; font-size: 11px;")
-        if hasattr(self, "check_updates_btn"):
-            self.check_updates_btn.setStyleSheet(
-                f"QPushButton {{ color: {muted}; font-size: 11px; padding: 2px 6px; border: none; background: transparent; }}"
-                f"QPushButton:hover {{ color: {fg}; }}"
-                f"QPushButton:disabled {{ color: {muted2}; }}"
-            )
-        if hasattr(self, "theme_btn"):
-            self.theme_btn.setStyleSheet(
-                f"QPushButton {{ color: {muted}; font-size: 11px; padding: 2px 6px; border: none; background: transparent; }}"
-                f"QPushButton:hover {{ color: {fg}; }}"
-            )
-        if hasattr(self, "log_btn"):
-            self.log_btn.setStyleSheet(
-                f"QPushButton {{ color: {muted}; font-size: 11px; padding: 2px 6px; border: none; background: transparent; }}"
-                f"QPushButton:hover {{ color: {fg}; }}"
-            )
         if hasattr(self, "credit_label"):
-            link_color = muted if self._theme_name == "dark" else muted
             self.credit_label.setText(
-                f'<a href="https://linktr.ee/maskuku" style="color:{link_color}; text-decoration:none;">creado por masku</a>'
+                f'<a href="https://linktr.ee/maskuku" style="color:{muted}; text-decoration:none;">creado por masku</a>'
             )
-        # Reaplicar estilo del banner de update si está visible
-        if hasattr(self, "update_frame") and self.update_frame.isVisible():
-            # conservar el estilo actual según el texto del botón/label es complejo;
-            # usar estilo neutro de info si no es el de "actualización disponible"
-            pass
 
     def _translate_option_label(self, key: str, label: str) -> str:
         if key in ("original", "en"):
@@ -608,6 +626,13 @@ class SimpleWindow(QWidget):
             set_idx(self.translate_combo, "translate_index", 0)
             set_idx(self.quality_combo, "quality_index", 2)
             set_idx(self.format_combo, "format_index", 1)
+
+            # palabras personalizadas
+            try:
+                self.custom_words_spin.setValue(int(cfg.get("custom_words", 6)))
+            except Exception:
+                self.custom_words_spin.setValue(6)
+            self._on_words_option_changed()
         finally:
             self._loading_prefs = False
 
@@ -618,6 +643,7 @@ class SimpleWindow(QWidget):
         self._config["translate_index"] = self.translate_combo.currentIndex()
         self._config["quality_index"] = self.quality_combo.currentIndex()
         self._config["format_index"] = self.format_combo.currentIndex()
+        self._config["custom_words"] = self.custom_words_spin.value()
         self._config["theme"] = self._theme_name
         _save_config(self._config)
 
@@ -640,6 +666,11 @@ class SimpleWindow(QWidget):
         idx = self.quality_combo.currentIndex()
         if 0 <= idx < len(QUALITY_OPTIONS):
             self.quality_desc.setText(QUALITY_OPTIONS[idx][5])
+
+    def _on_words_option_changed(self) -> None:
+        idx = self.words_combo.currentIndex()
+        is_custom = 0 <= idx < len(WORD_OPTIONS) and WORD_OPTIONS[idx][0] == 0
+        self.custom_words_spin.setVisible(is_custom)
 
     def _open_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -665,10 +696,14 @@ class SimpleWindow(QWidget):
             return
 
         opt = WORD_OPTIONS[self.words_combo.currentIndex()]
-        max_words, max_lines = opt[0], opt[1]
+        if opt[0] == 0:  # Personalizar
+            max_words = self.custom_words_spin.value()
+            max_lines = 1
+        else:
+            max_words, max_lines = opt[0], opt[1]
         target_language = TRANSLATE_OPTIONS[self.translate_combo.currentIndex()][0]
         q = QUALITY_OPTIONS[self.quality_combo.currentIndex()]
-        _, _, beam_size, best_of, temperature, _ = q
+        quality_key, _, beam_size, best_of, temperature, _ = q
 
         params = dict(
             max_words=max_words,
@@ -677,6 +712,7 @@ class SimpleWindow(QWidget):
             beam_size=beam_size,
             best_of=best_of,
             temperature=temperature,
+            multi_pass=(quality_key == "ultra"),
         )
 
         if not is_language_installed(target_language):
@@ -758,6 +794,7 @@ class SimpleWindow(QWidget):
             beam_size=params["beam_size"],
             best_of=params["best_of"],
             temperature=params["temperature"],
+            multi_pass=params.get("multi_pass", False),
         )
         self._worker.progress.connect(self._on_progress)
         self._worker.progress_pct.connect(self._on_transcribe_progress_pct)
@@ -913,18 +950,71 @@ class SimpleWindow(QWidget):
             self.check_updates_btn.setText("Buscar actualizaciones")
 
     def _show_changelog(self) -> None:
-        notes = (self._update_info or {}).get("notes", "").strip()
-        version = (self._update_info or {}).get("version", "")
-        title = f"Novedades v{version}" if version else "Novedades"
-        if not notes:
-            notes = "Sin notas de esta versión."
-        from PySide6.QtWidgets import QMessageBox
+        # Mostrar las novedades de la versión en la que está el usuario.
+        from PySide6.QtWidgets import QDialog, QTextBrowser, QVBoxLayout
 
-        box = QMessageBox(self)
-        box.setWindowTitle(title)
-        box.setText(notes)
-        box.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        box.exec()
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Novedades v{APP_VERSION}")
+        dlg.resize(520, 400)
+        lay = QVBoxLayout(dlg)
+        tb = QTextBrowser()
+        items = CHANGELOG.get(APP_VERSION)
+        if items:
+            parts = [f"<h3>v{APP_VERSION}</h3><ul>"]
+            for it in items:
+                parts.append(f"<li>{it}</li>")
+            parts.append("</ul>")
+            tb.setHtml("".join(parts))
+        else:
+            tb.setHtml(f"<p>Sin notas de la versión v{APP_VERSION}.</p>")
+        lay.addWidget(tb)
+        dlg.exec()
+
+    def _show_patch_notes(self) -> None:
+        from PySide6.QtWidgets import QDialog, QTextBrowser, QVBoxLayout
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Notas del parche")
+        dlg.resize(520, 440)
+        lay = QVBoxLayout(dlg)
+        tb = QTextBrowser()
+
+        def ver_key(item):
+            v = item[0]
+            try:
+                return tuple(int(p) for p in v.split("."))
+            except Exception:
+                return (0,)
+
+        parts = []
+        for ver, items in sorted(CHANGELOG.items(), key=lambda x: ver_key(x), reverse=True):
+            parts.append(f"<h3>v{ver}</h3><ul>")
+            for it in items:
+                parts.append(f"<li>{it}</li>")
+            parts.append("</ul>")
+        tb.setHtml("".join(parts))
+        lay.addWidget(tb)
+        dlg.exec()
+
+    def _show_how_it_works(self) -> None:
+        from PySide6.QtWidgets import QDialog, QLabel, QVBoxLayout
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Cómo funciona")
+        dlg.resize(480, 320)
+        lay = QVBoxLayout(dlg)
+        lbl = QLabel(
+            "<h3>Cómo funciona</h3>"
+            "<p><b>1. Elige tu archivo</b> — un audio o video (o arrástralo a la ventana).</p>"
+            "<p><b>2. Configura</b> — cuántas palabras por línea, idioma, calidad y formato.</p>"
+            "<p><b>3. Transcribe</b> — la IA escucha el audio <b>localmente</b> (sin internet) y genera subtítulos con tiempos.</p>"
+            "<p><b>4. Revisa y guarda</b> — ajusta el texto si hace falta y guárdalo en el formato que necesite tu editor.</p>"
+            "<p>Todo ocurre en tu PC: el modelo de IA y la traducción son locales.</p>"
+        )
+        lbl.setWordWrap(True)
+        lbl.setTextFormat(Qt.RichText)
+        lay.addWidget(lbl)
+        dlg.exec()
 
     def _on_update_available(self, info: dict) -> None:
         self._update_info = info
@@ -1036,6 +1126,16 @@ class SimpleWindow(QWidget):
     def _open_log(self) -> None:
         p = log_file()
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
+
+    def _clear_log(self) -> None:
+        p = log_file()
+        try:
+            p.write_text("", encoding="utf-8")
+        except Exception as exc:
+            self._show_error("No se pudo limpiar el log", str(exc))
+            return
+        self.log.info("Log limpiado por el usuario")
+        self.status_label.setText("🧹 Log limpiado.")
 
     def _show_error(self, title: str, msg: str) -> None:
         self.log.error("%s: %s", title, msg)

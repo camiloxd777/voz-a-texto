@@ -79,6 +79,31 @@ def _register_nvidia_dll_paths() -> None:
 _register_nvidia_dll_paths()
 
 
+def _hf_cache_model_path(model_size: str) -> Path | None:
+    """Busca el modelo en la caché de Hugging Face (si ya se descargó antes)."""
+    try:
+        cache_base = Path(
+            os.environ.get("HF_HOME")
+            or (Path.home() / ".cache" / "huggingface")
+        )
+    except Exception:
+        return None
+    hub = cache_base / "hub"
+    # faster-whisper resuelve "large-v3" -> "Systran/faster-whisper-large-v3".
+    repo_names = {
+        f"Systran--faster-whisper-{model_size}",
+        f"faster-whisper-{model_size}",
+    }
+    for repo in repo_names:
+        snapshots = hub / f"models--{repo}" / "snapshots"
+        if not snapshots.is_dir():
+            continue
+        for snap in snapshots.iterdir():
+            if snap.is_dir() and (snap / "model.bin").exists():
+                return snap
+    return None
+
+
 def _resolve_model_path(model_size: str) -> str:
     """Si el modelo viene incluido con la app, devuelve su ruta local.
 
@@ -118,6 +143,11 @@ def _resolve_model_path(model_size: str) -> str:
         except Exception:
             continue
 
+    # Caché de Hugging Face (para no volver a descargar si ya estaba).
+    cached = _hf_cache_model_path(model_size)
+    if cached is not None:
+        return str(cached)
+
     return model_size
 
 
@@ -138,6 +168,7 @@ class Segment:
     end: float
     text: str
     words: list[Word]
+    avg_logprob: float = 0.0
 
 
 class Transcriber:
@@ -164,6 +195,18 @@ class Transcriber:
             compute_type = "float16" if device == "cuda" else "int8"
 
         resolved = _resolve_model_path(model_size)
+
+        # En la app empaquetada, el modelo viene incluido. Si no está (por
+        # instalación corrupta o borrado manual), avisar claro en vez de
+        # intentar descargarlo o fallar con un error confuso.
+        if getattr(sys, "frozen", False):
+            resolved_path = Path(resolved)
+            if not (resolved_path.is_dir() and (resolved_path / "model.bin").exists()):
+                raise RuntimeError(
+                    "No se encontró el modelo de IA de Whisper.\n\n"
+                    "Reinstala la app para restaurar el modelo, o revisa que la "
+                    "carpeta 'models' esté junto al programa."
+                )
 
         self.model_size = model_size
         self.model_path = resolved
@@ -199,11 +242,14 @@ class Transcriber:
         best_of: int = 8,
         temperature: float | list[float] = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0),
         progress_cb=None,
+        condition_on_previous_text: bool = True,
+        initial_prompt: str | None = None,
     ) -> tuple[list[Segment], dict]:
         """Transcribe `audio_path` y devuelve (segmentos, info).
 
         `task`: "transcribe" (idioma original) o "translate" (traducir a inglés).
         `progress_cb`: callback opcional (current_seconds, total_seconds) por segmento.
+        `initial_prompt`: texto opcional que orienta el estilo/vocabulario.
         `info` contiene language, language_probability, duration, etc.
         """
         segments_iter, info = self._model.transcribe(
@@ -215,7 +261,8 @@ class Transcriber:
             beam_size=beam_size,
             best_of=best_of,
             temperature=list(temperature) if isinstance(temperature, (list, tuple)) else temperature,
-            condition_on_previous_text=True,
+            condition_on_previous_text=condition_on_previous_text,
+            initial_prompt=initial_prompt or None,
         )
 
         total = float(getattr(info, "duration", 0) or 0)
@@ -233,6 +280,7 @@ class Transcriber:
                     end=float(seg.end),
                     text=seg.text.strip(),
                     words=words,
+                    avg_logprob=float(getattr(seg, "avg_logprob", 0.0) or 0.0),
                 )
             )
             if progress_cb:
@@ -247,3 +295,126 @@ class Transcriber:
             "duration": info.duration,
             "duration_after_vad": info.duration_after_vad,
         }
+
+    def transcribe_multi_pass(
+        self,
+        audio_path: str | Path,
+        language: str | None = None,
+        word_timestamps: bool = True,
+        task: str = "transcribe",
+        beam_size: int = 8,
+        best_of: int = 8,
+        temperature: float | list[float] = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0),
+        progress_cb=None,
+        initial_prompt: str | None = None,
+    ) -> tuple[list[Segment], dict]:
+        """Transcribe con varias pasadas y elige el mejor resultado por confianza.
+
+        Pasadas:
+          1. 1.0x, VAD on,  contexto previo on
+          2. 1.0x, VAD off, contexto previo on
+          3. 1.0x, VAD on,  contexto previo off
+          4. 0.85x ralentizado (tono intacto)
+          5. 0.75x ralentizado (tono intacto)
+
+        Devuelve (segmentos del mejor pase, info del pase normal).
+        """
+        import shutil
+        import tempfile
+
+        from .audio import slow_audio
+
+        specs = [
+            ("normal", 1.0, True, True),
+            ("normal_novad", 1.0, False, True),
+            ("normal_nocond", 1.0, True, False),
+            ("slow85", 0.85, True, True),
+            ("slow75", 0.75, True, True),
+        ]
+
+        temp_dir = Path(tempfile.mkdtemp(prefix="subtitulos-passes-"))
+        total_passes = len(specs)
+        best_segments: list[Segment] | None = None
+        best_score = float("-inf")
+        base_info: dict | None = None
+
+        try:
+            for i, (_name, factor, vad, cond) in enumerate(specs):
+                audio = audio_path
+                if factor != 1.0:
+                    audio = slow_audio(audio_path, factor, work_dir=temp_dir)
+
+                def make_pb(i: int):
+                    def pb(cur: float, tot: float) -> None:
+                        if not progress_cb:
+                            return
+                        frac = (cur / tot) if tot > 0 else 0.0
+                        try:
+                            progress_cb(i + frac, total_passes)
+                        except Exception:
+                            pass
+                    return pb
+
+                segs, info = self.transcribe(
+                    audio,
+                    language=language,
+                    word_timestamps=word_timestamps,
+                    vad_filter=vad,
+                    task=task,
+                    beam_size=beam_size,
+                    best_of=best_of,
+                    temperature=temperature,
+                    condition_on_previous_text=cond,
+                    progress_cb=make_pb(i),
+                    initial_prompt=initial_prompt,
+                )
+
+                if factor != 1.0:
+                    segs = [_rescale_segment(s, factor) for s in segs]
+
+                if base_info is None:
+                    base_info = info
+
+                score = _score_pass(segs)
+                if segs and score > best_score:
+                    best_score = score
+                    best_segments = segs
+
+            if progress_cb:
+                try:
+                    progress_cb(total_passes, total_passes)
+                except Exception:
+                    pass
+
+            if best_segments is None:
+                best_segments = []
+
+            return best_segments, base_info or {}
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def _rescale_segment(seg: Segment, factor: float) -> Segment:
+    return Segment(
+        start=seg.start * factor,
+        end=seg.end * factor,
+        text=seg.text,
+        words=[
+            Word(start=w.start * factor, end=w.end * factor, text=w.text)
+            for w in seg.words
+        ],
+        avg_logprob=seg.avg_logprob,
+    )
+
+
+def _score_pass(segments: list[Segment]) -> float:
+    """Confianza media ponderada por número de palabras del pase."""
+    total_words = 0
+    conf_sum = 0.0
+    for s in segments:
+        n = len(s.words) or 1
+        total_words += n
+        conf_sum += s.avg_logprob * n
+    if total_words == 0:
+        return float("-inf")
+    return conf_sum / total_words

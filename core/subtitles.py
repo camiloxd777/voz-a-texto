@@ -147,13 +147,10 @@ def build_cues(
 
     flush()
 
-    # Evitar solapamientos y sangrado al siguiente subtítulo.
-    # Dejar un pequeño hueco cuando sea posible para que no "pise" la siguiente voz.
+    # Rellenar huecos: que cada subtítulo termine donde empieza el siguiente,
+    # para que no queden espacios vacíos en pantalla entre frases.
     for i in range(len(cues) - 1):
-        next_start = cues[i + 1].start
-        max_end = next_start - 0.02 if (next_start - cues[i].start) > 0.08 else next_start
-        if cues[i].end > max_end:
-            cues[i].end = max(cues[i].start + 0.05, max_end)
+        cues[i].end = cues[i + 1].start
 
     track = SubtitleTrack(cues)
     track.reindex()

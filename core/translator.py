@@ -19,6 +19,7 @@ log = get_logger("translator")
 TARGET_LANGUAGES = {
     "original": {"label": "Mantener original", "argos": None},
     "en": {"label": "Inglés", "argos": "en"},
+    "es": {"label": "Español", "argos": "es"},
     "ja": {"label": "Japonés", "argos": "ja"},
     "zh": {"label": "Chino", "argos": "zh"},
     "fr": {"label": "Francés", "argos": "fr"},

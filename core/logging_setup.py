@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 
@@ -39,7 +40,13 @@ def setup_logging() -> None:
 
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 
-    fh = logging.FileHandler(log_file(), encoding="utf-8")
+    # Rotación: mantiene app.log pequeño y rota a app.log.1, app.log.2, app.log.3.
+    fh = RotatingFileHandler(
+        log_file(),
+        maxBytes=2 * 1024 * 1024,  # 2 MB
+        backupCount=3,
+        encoding="utf-8",
+    )
     fh.setLevel(logging.DEBUG)
     fh.setFormatter(fmt)
     logger.addHandler(fh)

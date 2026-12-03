@@ -38,6 +38,8 @@ class TranscribeWorker(QThread):
         beam_size: int = 8,
         best_of: int = 8,
         temperature=None,
+        multi_pass: bool = False,
+        initial_prompt: str | None = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -55,6 +57,8 @@ class TranscribeWorker(QThread):
         self.beam_size = beam_size
         self.best_of = best_of
         self.temperature = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0] if temperature is None else temperature
+        self.multi_pass = multi_pass
+        self.initial_prompt = initial_prompt
         self.log = get_logger("worker")
 
     def run(self) -> None:
@@ -81,17 +85,32 @@ class TranscribeWorker(QThread):
                 if total > 0:
                     self.progress_pct.emit(int(min(100.0, current * 100.0 / total)))
 
-            segments, info = transcriber.transcribe(
-                audio_path,
-                language=language,
-                word_timestamps=True,
-                vad_filter=True,
-                task=task,
-                beam_size=self.beam_size,
-                best_of=self.best_of,
-                temperature=self.temperature,
-                progress_cb=on_seg,
-            )
+            if self.multi_pass:
+                self.log.info("Transcripción multi-pass (máxima calidad)")
+                segments, info = transcriber.transcribe_multi_pass(
+                    audio_path,
+                    language=language,
+                    word_timestamps=True,
+                    task=task,
+                    beam_size=self.beam_size,
+                    best_of=self.best_of,
+                    temperature=self.temperature,
+                    progress_cb=on_seg,
+                    initial_prompt=self.initial_prompt,
+                )
+            else:
+                segments, info = transcriber.transcribe(
+                    audio_path,
+                    language=language,
+                    word_timestamps=True,
+                    vad_filter=True,
+                    task=task,
+                    beam_size=self.beam_size,
+                    best_of=self.best_of,
+                    temperature=self.temperature,
+                    progress_cb=on_seg,
+                    initial_prompt=self.initial_prompt,
+                )
             self.log.info("Transcripción lista: %d segmentos, idioma=%s", len(segments), info.get("language"))
 
             words = [w for seg in segments for w in seg.words]
@@ -128,4 +147,10 @@ class TranscribeWorker(QThread):
             self.finished_ok.emit(cues, str(audio_path), info)
         except Exception as exc:  # noqa: BLE001
             self.log.exception("Error en la transcripción")
+            if audio_path:
+                try:
+                    from pathlib import Path
+                    Path(audio_path).unlink(missing_ok=True)
+                except Exception:
+                    pass
             self.failed.emit(str(exc))

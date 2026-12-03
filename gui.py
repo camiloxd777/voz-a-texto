@@ -10,9 +10,11 @@ import sys
 
 
 def main() -> int:
+    from core.audio import cleanup_residual_temp_files
     from core.logging_setup import get_logger, log_file, setup_logging
 
     setup_logging()
+    cleanup_residual_temp_files()
     log = get_logger("gui")
     log.info("App iniciando (versión %s)", _version_string())
 
