@@ -189,6 +189,59 @@ def download_language(
         )
 
 
+def list_installed_languages() -> list[str]:
+    """Devuelve códigos de idiomas descargados (excluye 'en' base si no tiene paquete)."""
+    _ensure_argos_configured()
+    try:
+        import argostranslate.translate as argos_translate
+        installed = argos_translate.get_installed_languages()
+        return sorted({l.code for l in installed if l.code != "en"})
+    except Exception:
+        return []
+
+
+def list_installed_packages() -> list[dict]:
+    """Lista paquetes Argos instalados en disco."""
+    pkg_dir = get_package_dir()
+    out: list[dict] = []
+    try:
+        for p in sorted(pkg_dir.iterdir()):
+            if p.is_dir():
+                out.append({"name": p.name, "path": str(p)})
+    except Exception:
+        pass
+    return out
+
+
+def uninstall_language(target_code: str) -> bool:
+    """Borra el/los paquete(s) en->target_code. Devuelve True si borró algo."""
+    import shutil
+
+    _ensure_argos_configured()
+    pkg_dir = get_package_dir()
+    removed = False
+    code = target_code.strip().lower()
+    try:
+        for p in pkg_dir.iterdir():
+            if not p.is_dir():
+                continue
+            n = p.name.lower()
+            # patrones: translate-en_xx-*, en_xx, *-en-xx-*, *en_xx*
+            if (f"en_{code}" in n or f"en-{code}" in n) and not n.startswith(code + "_en"):
+                shutil.rmtree(p, ignore_errors=True)
+                removed = True
+    except Exception:
+        pass
+
+    # limpiar cache de idiomas instalados
+    try:
+        import argostranslate.translate as argos_translate
+        argos_translate.get_installed_languages.cache_clear()
+    except Exception:
+        pass
+    return removed
+
+
 def translate_texts(texts: list[str], target_code: str) -> list[str]:
     """Traduce una lista de textos del inglés a `target_code` usando Argos.
 

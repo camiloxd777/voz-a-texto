@@ -2,6 +2,22 @@
 
 # Clave: versión (sin la "v"). Valor: lista de novedades en orden.
 CHANGELOG = {
+    "1.7.0": [
+        "Opción AMD Radeon / Intel (Vulkan): motor whisper.cpp + Vulkan opcional.",
+        "Instalador: nuevo tipo AMD Radeon / Intel + componente.",
+        "Sin perder los modos NVIDIA (CUDA) ni CPU.",
+    ],
+    "1.6.0": [
+        "Gestor de descargas: ver e desinstalar idiomas.",
+        "Información del programa: IA, idioma, CPS, dudas, CMDs.",
+        "Pista para la IA movida a su propio diálogo.",
+        "Palabras dudosas (⚠) + velocidad de lectura (CPS).",
+        "Buscar/reemplazar, saltar a siguiente duda, deshacer y rehacer en revisión.",
+        "Abrir el subtítulo en editor externo.",
+        "Recordar última carpeta + revisar de nuevo.",
+        "Progreso más claro + atajos + ayuda contextual.",
+        "No abrir ventanas CMD (ffmpeg/actualización).",
+    ],
     "1.5.0": [
         "Nueva calidad «Máxima calidad» (varias pasadas + audio ralentizado).",
         "Subtítulos continuos: sin huecos vacíos entre frases.",

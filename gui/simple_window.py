@@ -11,6 +11,7 @@ from PySide6.QtCore import Qt, QThread, QUrl, Signal
 from PySide6.QtGui import QAction, QDesktopServices, QFont
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -20,6 +21,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMenu,
     QMenuBar,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QSpinBox,
@@ -29,6 +31,7 @@ from PySide6.QtWidgets import (
 
 from core.changelog import CHANGELOG
 from core.exporters import to_ass, to_sbv, to_srt, to_ttml, to_vegas_csv
+from core.hardware import detect_all, is_low_end, recommendation, vulkan_backend_ready
 from core.logging_setup import get_logger, log_file
 from core.translator import TARGET_LANGUAGES, download_language, is_language_installed
 from core.updater import apply_update, check_for_update, download_update
@@ -38,10 +41,24 @@ from .review_dialog import ReviewDialog
 from .worker import TranscribeWorker
 
 # Ajustes fijos del flujo simple.
+BUILD_VARIANT = os.environ.get("SUBTITULOS_BUILD", "original").lower()
+CUDA_ONLY = BUILD_VARIANT == "cuda"
+AMD_VULKAN = BUILD_VARIANT == "amd"
+FORCED_ALIGNMENT = (
+    os.environ.get("SUBTITULOS_FORCED_ALIGNMENT", "").lower() in ("1", "true", "yes")
+    or CUDA_ONLY
+    or AMD_VULKAN
+)
+
 FPS = 60.0          # frame rate de tu proyecto de Vegas
 LANGUAGE = "auto"   # detecta el idioma solo (español, inglés, etc.)
 MODEL = "large-v3"  # el modelo más preciso de Whisper open-source
-DEVICE = "auto"     # usa GPU si hay, si no CPU
+if CUDA_ONLY:
+    DEVICE = "cuda"     # build NVIDIA: CUDA requerido, sin CPU/CUDA-fallback
+elif AMD_VULKAN:
+    DEVICE = "vulkan"   # build AMD: Vulkan requerido, sin CPU/CUDA-fallback
+else:
+    DEVICE = "auto"     # app original: usa GPU si hay, si no CPU
 MAX_CHARS = 45      # tope de seguridad (el selector de palabras manda)
 MAX_GAP = 0.4
 MIN_DURATION = 0.3
@@ -332,11 +349,19 @@ class SimpleWindow(QWidget):
         if self._theme_name not in THEMES:
             self._theme_name = "dark"
         self.log = get_logger("gui")
+        self.hw = detect_all()
+        self.hw_rec = recommendation(self.hw)
 
         self._build_ui()
         self._apply_theme()
         self._load_prefs()
         self._start_update_check()
+
+        # Diálogo de hardware: obligatorio la primera vez.
+        if not self._config.get("hardware_seen"):
+            self._config["hardware_seen"] = True
+            _save_config(self._config)
+            self._show_hardware_dialog(first_run=True)
 
     # ------------------------------------------------------------------
     # Drag & drop
@@ -403,6 +428,7 @@ class SimpleWindow(QWidget):
         fg.setSpacing(8)
         self.open_btn = QPushButton("Seleccionar audio / video")
         self.open_btn.setMinimumHeight(40)
+        self.open_btn.setToolTip("Elige un audio/video o arrástralo a la ventana (Ctrl+O)")
         self.open_btn.clicked.connect(self._open_file)
         fg.addWidget(self.open_btn)
         self.file_label = QLabel("Arrastra un archivo aquí o usa el botón")
@@ -482,16 +508,35 @@ class SimpleWindow(QWidget):
         root.addWidget(sub_group)
 
         # --- Transcribir ---
+        self.vulkan_check = QCheckBox("Acelerar con GPU AMD/Intel (Radeon) vía Vulkan")
+        self.vulkan_check.setChecked(AMD_VULKAN)
+        self.vulkan_check.toggled.connect(self._save_prefs)
+        self.vulkan_check.setVisible(False if CUDA_ONLY or AMD_VULKAN else vulkan_backend_ready())
+        root.addWidget(self.vulkan_check)
+
         self.transcribe_btn = QPushButton("📝  Transcribir")
         self.transcribe_btn.setMinimumHeight(44)
         self.transcribe_btn.setEnabled(False)
+        self.transcribe_btn.setShortcut("Ctrl+Return")
+        self.transcribe_btn.setToolTip("Transcribir el audio seleccionado (Ctrl+Enter)")
         self.transcribe_btn.clicked.connect(self._transcribe)
         root.addWidget(self.transcribe_btn)
 
         self.progress = QProgressBar()
         self.progress.setRange(0, 0)
         self.progress.setVisible(False)
+        self.progress.setFormat("%p%")
         root.addWidget(self.progress)
+
+        self.cancel_btn = QPushButton("Cancelar transcripción")
+        self.cancel_btn.setVisible(False)
+        self.cancel_btn.clicked.connect(self._cancel_transcription)
+        root.addWidget(self.cancel_btn)
+
+        self.stage_label = QLabel("")
+        self.stage_label.setAlignment(Qt.AlignCenter)
+        self.stage_label.setStyleSheet("color: #5bd3ff; font-weight: bold;")
+        root.addWidget(self.stage_label)
 
         self.status_label = QLabel("")
         self.status_label.setAlignment(Qt.AlignCenter)
@@ -519,6 +564,9 @@ class SimpleWindow(QWidget):
         self.save_as_btn = QPushButton("Guardar como...")
         self.save_as_btn.clicked.connect(self._save_as_again)
         buttons.addWidget(self.save_as_btn)
+        self.open_editor_btn = QPushButton("Abrir en editor externo")
+        self.open_editor_btn.clicked.connect(self._open_external_editor)
+        buttons.addWidget(self.open_editor_btn)
         result_layout.addLayout(buttons)
         root.addWidget(self.result_frame)
 
@@ -544,6 +592,7 @@ class SimpleWindow(QWidget):
 
         file_menu = menubar.addMenu("Archivo")
         act_open = QAction("Seleccionar audio/video", self)
+        act_open.setShortcut("Ctrl+O")
         act_open.triggered.connect(self._open_file)
         file_menu.addAction(act_open)
         act_quit = QAction("Salir", self)
@@ -557,12 +606,25 @@ class SimpleWindow(QWidget):
         act_notes = QAction("Notas del parche", self)
         act_notes.triggered.connect(self._show_patch_notes)
         tools_menu.addAction(act_notes)
+        act_review = QAction("Revisar de nuevo", self)
+        act_review.triggered.connect(self._re_review)
+        tools_menu.addAction(act_review)
+        act_prompt = QAction("Pista para la IA", self)
+        act_prompt.triggered.connect(self._show_prompt_dialog)
+        tools_menu.addAction(act_prompt)
+        act_mgr = QAction("Gestor de descargas", self)
+        act_mgr.triggered.connect(self._show_download_manager)
+        tools_menu.addAction(act_mgr)
         act_log = QAction("Abrir log", self)
         act_log.triggered.connect(self._open_log)
         tools_menu.addAction(act_log)
         act_clear_log = QAction("Limpiar log", self)
         act_clear_log.triggered.connect(self._clear_log)
         tools_menu.addAction(act_clear_log)
+        tools_menu.addSeparator()
+        act_uninstall = QAction("Desinstalar", self)
+        act_uninstall.triggered.connect(self._uninstall)
+        tools_menu.addAction(act_uninstall)
         tools_menu.addSeparator()
         self.theme_action = QAction("Modo claro", self)
         self.theme_action.triggered.connect(self._toggle_theme)
@@ -572,6 +634,12 @@ class SimpleWindow(QWidget):
         act_how = QAction("Cómo funciona", self)
         act_how.triggered.connect(self._show_how_it_works)
         help_menu.addAction(act_how)
+        act_info = QAction("Información del programa", self)
+        act_info.triggered.connect(self._show_about)
+        help_menu.addAction(act_info)
+        act_hw = QAction("Mi equipo", self)
+        act_hw.triggered.connect(self._show_hardware_dialog)
+        help_menu.addAction(act_hw)
 
         root.addWidget(menubar)
 
@@ -633,6 +701,18 @@ class SimpleWindow(QWidget):
             except Exception:
                 self.custom_words_spin.setValue(6)
             self._on_words_option_changed()
+
+            prompt = cfg.get("prompt_text", "")
+            self._prompt_text = prompt if isinstance(prompt, str) else ""
+
+            self._last_save_dir = cfg.get("last_save_dir", "")
+            if hasattr(self, "vulkan_check"):
+                if CUDA_ONLY:
+                    self.vulkan_check.setChecked(False)
+                elif AMD_VULKAN:
+                    self.vulkan_check.setChecked(True)
+                else:
+                    self.vulkan_check.setChecked(bool(cfg.get("vulkan", False)) and vulkan_backend_ready())
         finally:
             self._loading_prefs = False
 
@@ -644,6 +724,8 @@ class SimpleWindow(QWidget):
         self._config["quality_index"] = self.quality_combo.currentIndex()
         self._config["format_index"] = self.format_combo.currentIndex()
         self._config["custom_words"] = self.custom_words_spin.value()
+        self._config["prompt_text"] = getattr(self, "_prompt_text", "")
+        self._config["vulkan"] = bool(hasattr(self, "vulkan_check") and self.vulkan_check.isChecked())
         self._config["theme"] = self._theme_name
         _save_config(self._config)
 
@@ -665,7 +747,11 @@ class SimpleWindow(QWidget):
     def _update_quality_desc(self) -> None:
         idx = self.quality_combo.currentIndex()
         if 0 <= idx < len(QUALITY_OPTIONS):
-            self.quality_desc.setText(QUALITY_OPTIONS[idx][5])
+            desc = QUALITY_OPTIONS[idx][5]
+            key = QUALITY_OPTIONS[idx][0]
+            if key == "ultra" and (self.hw_rec.get("mode") == "cpu" or self.hw_rec.get("warnings")):
+                desc += "\n⚠️ AVISO: EN TU EQUIPO ESTA CALIDAD PUEDE TARDAR MUCHO."
+            self.quality_desc.setText(desc)
 
     def _on_words_option_changed(self) -> None:
         idx = self.words_combo.currentIndex()
@@ -695,6 +781,29 @@ class SimpleWindow(QWidget):
         if not self._input_path:
             return
 
+        if CUDA_ONLY:
+            try:
+                import ctranslate2
+                gpu_ok = ctranslate2.get_cuda_device_count() > 0
+            except Exception:
+                gpu_ok = False
+            if not gpu_ok:
+                self._show_error(
+                    "GPU NVIDIA requerida",
+                    "Esta build CUDA no incluye ni permite fallback CPU. "
+                    "Necesitas NVIDIA + CUDA + driver compatible.",
+                )
+                return
+        elif AMD_VULKAN:
+            if not vulkan_backend_ready():
+                self._show_error(
+                    "GPU AMD Radeon + Vulkan requerida",
+                    "Esta build AMD no incluye ni permite fallback CPU/CUDA. "
+                    "Revisa componente Vulkan, whisper-cli, ggml-large-v3-q5_0, "
+                    "runtime Vulkan y driver Radeon.",
+                )
+                return
+
         opt = WORD_OPTIONS[self.words_combo.currentIndex()]
         if opt[0] == 0:  # Personalizar
             max_words = self.custom_words_spin.value()
@@ -713,6 +822,23 @@ class SimpleWindow(QWidget):
             best_of=best_of,
             temperature=temperature,
             multi_pass=(quality_key == "ultra"),
+            forced_alignment=FORCED_ALIGNMENT,
+            scene_sync=FORCED_ALIGNMENT,
+            initial_prompt=(getattr(self, "_prompt_text", "") or "").strip() or None,
+            backend=(
+                "faster-whisper"
+                if CUDA_ONLY
+                else "vulkan"
+                if AMD_VULKAN
+                else "vulkan"
+                if (
+                    hasattr(self, "vulkan_check")
+                    and self.vulkan_check.isChecked()
+                    and not self.vulkan_check.isHidden()
+                    and vulkan_backend_ready()
+                )
+                else "faster-whisper"
+            ),
         )
 
         if not is_language_installed(target_language):
@@ -795,34 +921,58 @@ class SimpleWindow(QWidget):
             best_of=params["best_of"],
             temperature=params["temperature"],
             multi_pass=params.get("multi_pass", False),
+            initial_prompt=params.get("initial_prompt"),
+            backend=params.get("backend", "faster-whisper"),
+            forced_alignment=params.get("forced_alignment", FORCED_ALIGNMENT),
+            scene_sync=params.get("scene_sync", FORCED_ALIGNMENT),
         )
         self._worker.progress.connect(self._on_progress)
         self._worker.progress_pct.connect(self._on_transcribe_progress_pct)
         self._worker.finished_ok.connect(self._on_finished)
         self._worker.failed.connect(self._on_failed)
+        self._worker.cancelled.connect(self._on_cancelled)
 
         self.transcribe_btn.setEnabled(False)
         self.open_btn.setEnabled(False)
         self.progress.setVisible(True)
         self.progress.setRange(0, 0)
+        self.progress.setValue(0)
+        self.stage_label.setText("Preparando...")
         self.status_label.setText("Preparando...")
+        self.cancel_btn.setVisible(True)
+        self.cancel_btn.setEnabled(True)
         self.result_frame.setVisible(False)
         self._worker.start()
 
     def _on_progress(self, msg: str) -> None:
+        if self._worker and self._worker._cancelled:
+            return
+        self.stage_label.setText(msg)
         self.status_label.setText(msg)
         # Fuera de la fase de transcripción la barra queda indeterminada.
         if "Transcribiendo" not in msg:
             self.progress.setRange(0, 0)
 
     def _on_transcribe_progress_pct(self, pct: int) -> None:
+        if self._worker and self._worker._cancelled:
+            return
         if self.progress.maximum() == 0:
             self.progress.setRange(0, 100)
         self.progress.setValue(pct)
+        self.stage_label.setText(f"Transcribiendo... {pct}%")
         self.status_label.setText(f"Transcribiendo... {pct}%")
 
     def _on_finished(self, cues: list, audio_path: str, info: dict) -> None:
+        if self._worker and self._worker._cancelled:
+            self._on_cancelled()
+            self._cleanup_audio(audio_path)
+            return
         self.progress.setVisible(False)
+        self.progress.setRange(0, 0)
+        self.progress.setValue(0)
+        self.cancel_btn.setVisible(False)
+        self.cancel_btn.setEnabled(False)
+        self.stage_label.setText("")
         self.transcribe_btn.setEnabled(True)
         self.open_btn.setEnabled(True)
 
@@ -833,6 +983,9 @@ class SimpleWindow(QWidget):
 
         # Revisión antes de generar el archivo.
         self.status_label.setText(f"Transcripción lista: {len(cues)} subtítulos. Revisa antes de generar.")
+        self._last_cues = [type(c)(index=c.index, start=c.start, end=c.end, text=c.text,
+                                   confidence=getattr(c, "confidence", 1.0), cps=getattr(c, "cps", 0.0)) for c in cues]
+        self._last_info = info
         dialog = ReviewDialog(cues, info, self)
         accepted = dialog.exec()
         self._cleanup_audio(audio_path)
@@ -863,7 +1016,10 @@ class SimpleWindow(QWidget):
         self.log.info("Exportado a %s (%s)", out_path, fmt["key"])
 
     def _ask_save_path(self, fmt: dict) -> Path | None:
-        default_dir = str(Path(self._input_path).parent)
+        if getattr(self, "_last_save_dir", "") and os.path.isdir(self._last_save_dir):
+            default_dir = self._last_save_dir
+        else:
+            default_dir = str(Path(self._input_path).parent)
         default_name = Path(self._input_path).stem + fmt["ext"]
         filters = {
             "csv": "Vegas CSV (*.csv)",
@@ -883,6 +1039,13 @@ class SimpleWindow(QWidget):
         p = Path(path)
         if not p.suffix:
             p = p.with_suffix(fmt["ext"].replace(".vegas", "") if fmt["key"] == "csv" else fmt["ext"])
+        # recordar carpeta elegida
+        try:
+            self._last_save_dir = str(p.parent)
+            self._config["last_save_dir"] = self._last_save_dir
+            _save_config(self._config)
+        except Exception:
+            pass
         return p
 
     def _export_cues(self, cues: list, fmt: dict, out_path: Path) -> None:
@@ -911,6 +1074,37 @@ class SimpleWindow(QWidget):
         self.status_label.setText(f"Guardado en: {out_path.name}")
         self.log.info("Re-exportado a %s (%s)", out_path, fmt["key"])
 
+    def _open_external_editor(self) -> None:
+        path = self.path_edit.text().strip()
+        if not path:
+            return
+        # abrir con la app predeterminada del sistema
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(path))))
+
+    def _re_review(self) -> None:
+        cues = getattr(self, "_last_cues", None)
+        info = getattr(self, "_last_info", {}) or {}
+        if not cues:
+            self.status_label.setText("No hay transcripción previa para revisar.")
+            return
+        fmt = FORMATS[self.format_combo.currentIndex()]
+        dialog = ReviewDialog(cues, info, self)
+        accepted = dialog.exec()
+        if not accepted:
+            return
+        final_cues = dialog.result_cues()
+        if not final_cues:
+            return
+        out_path = self._ask_save_path(fmt)
+        if not out_path:
+            return
+        self._export_cues(final_cues, fmt, out_path)
+        self._last_export_cues = final_cues
+        self.path_edit.setText(str(out_path))
+        self.result_frame.setVisible(True)
+        self.status_label.setText(f"Re-guardado: {out_path.name}")
+        self.log.info("Re-revisado y exportado a %s (%s)", out_path, fmt["key"])
+
     @staticmethod
     def _cleanup_audio(audio_path: str | None) -> None:
         if not audio_path:
@@ -921,12 +1115,46 @@ class SimpleWindow(QWidget):
             pass
 
     def _on_failed(self, msg: str) -> None:
+        if self._worker and self._worker._cancelled:
+            self._on_cancelled()
+            return
         self.progress.setVisible(False)
+        self.progress.setRange(0, 0)
+        self.progress.setValue(0)
+        self.cancel_btn.setVisible(False)
+        self.cancel_btn.setEnabled(False)
         self.transcribe_btn.setEnabled(True)
         self.open_btn.setEnabled(True)
+        self.stage_label.setText("")
         self.status_label.setText("")
         self.result_frame.setVisible(False)
         self._show_error("Error", msg)
+
+    def _on_cancelled(self) -> None:
+        self.progress.setVisible(False)
+        self.progress.setRange(0, 0)
+        self.progress.setValue(0)
+        self.cancel_btn.setVisible(False)
+        self.cancel_btn.setEnabled(False)
+        self.transcribe_btn.setEnabled(True)
+        self.open_btn.setEnabled(True)
+        self.stage_label.setText("")
+        self.status_label.setText("")
+        self.result_frame.setVisible(False)
+
+    def _cancel_transcription(self) -> None:
+        if self._worker:
+            self._worker.cancel()
+        self.progress.setVisible(False)
+        self.progress.setRange(0, 0)
+        self.progress.setValue(0)
+        self.cancel_btn.setVisible(False)
+        self.cancel_btn.setEnabled(False)
+        self.transcribe_btn.setEnabled(True)
+        self.open_btn.setEnabled(True)
+        self.stage_label.setText("")
+        self.status_label.setText("")
+        self.result_frame.setVisible(False)
 
     # ------------------------------------------------------------------
     # Actualizaciones
@@ -1015,6 +1243,178 @@ class SimpleWindow(QWidget):
         lbl.setTextFormat(Qt.RichText)
         lay.addWidget(lbl)
         dlg.exec()
+
+    def _show_prompt_dialog(self) -> None:
+        from PySide6.QtWidgets import QDialog, QLabel, QPlainTextEdit, QPushButton, QVBoxLayout
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Pista para la IA (initial_prompt)")
+        dlg.resize(460, 220)
+        lay = QVBoxLayout(dlg)
+        lbl = QLabel("Palabras sueltas o ejemplo corto (nombres/vocabulario/estilo). No son instrucciones.")
+        lbl.setWordWrap(True); lay.addWidget(lbl)
+        edit = QPlainTextEdit()
+        edit.setPlainText(getattr(self, "_prompt_text", ""))
+        edit.setPlaceholderText("Phoenix, healer, DPS, Nacho...")
+        lay.addWidget(edit)
+        btn = QPushButton("Guardar")
+        def save():
+            self._prompt_text = edit.toPlainText().strip()
+            self._save_prefs(); dlg.accept()
+        btn.clicked.connect(save); lay.addWidget(btn)
+        dlg.exec()
+
+    def _show_download_manager(self) -> None:
+        from PySide6.QtWidgets import (
+            QDialog, QLabel, QListWidget, QPushButton, QVBoxLayout, QMessageBox,
+        )
+        from core.translator import list_installed_languages, list_installed_packages, uninstall_language
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Gestor de descargas")
+        dlg.resize(480, 360)
+        lay = QVBoxLayout(dlg)
+
+        lay.addWidget(QLabel("Idiomas de traducción descargados:"))
+        lang_list = QListWidget(); lay.addWidget(lang_list, 1)
+
+        def refresh():
+            lang_list.clear()
+            langs = list_installed_languages()
+            if not langs:
+                lang_list.addItem("(ninguno descargado)")
+            else:
+                for c in langs:
+                    lang_list.addItem(c)
+        refresh()
+
+        def remove_selected():
+            item = lang_list.currentItem()
+            if not item: return
+            code = item.text().strip()
+            if not code or code.startswith("("): return
+            ok = uninstall_language(code)
+            self._refresh_translate_combo()
+            refresh()
+            QMessageBox.information(dlg, "Gestor", f"«{code}» " + ("desinstalado." if ok else "no se pudo desinstalar."))
+        btn_rm = QPushButton("Desinstalar seleccionado"); btn_rm.clicked.connect(remove_selected); lay.addWidget(btn_rm)
+
+        pkgs = list_installed_packages()
+        info = QLabel("Paquetes en disco: " + (str(len(pkgs)) if pkgs else "0")); lay.addWidget(info)
+
+        dlg.exec()
+
+    def _show_about(self) -> None:
+        from PySide6.QtWidgets import QDialog, QLabel, QVBoxLayout
+        from core.version import APP_VERSION
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Información del programa")
+        dlg.resize(520, 440)
+        lay = QVBoxLayout(dlg)
+        text = (
+            f"<h3>Subtítulos automáticos v{APP_VERSION}</h3>"
+            "<p>Transcribe audio/video en local y genera subtítulos con tiempos.</p>"
+            "<p><b>Idioma</b>: interfaz en español; detecta el idioma del audio; traduce a idiomas bajo demanda.</p>"
+            "<p><b>IA</b>: Whisper <b>large-v3</b> (faster-whisper, local/offline). "
+            "No envía tu audio a internet. GPU NVIDIA (CUDA), AMD/Intel (Vulkan) o CPU. "
+            "Calidad <b>Máxima calidad</b> = varias pasadas + audio ralentizado; en Vulkan, una pasada.</p>"
+            "<p><b>¿Qué es CPS?</b> Caracteres por segundo. Si es muy alto (~&gt;21), el subtítulo puede ser rápido para leer.</p>"
+            "<p><b>¿Qué son las 'dudas' (⚠)?</b> Whisper da confianza por palabra. Si un subtítulo tiene palabra poco segura, "
+            "se marca ⚠ para que lo revises. No significa que esté mal, solo que conviene revisarlo.</p>"
+            "<p><b>¿Por qué se abren/cierran CMDs?</b> Cuando ocurre, suele ser porque se usa <b>ffmpeg</b> "
+            "(extraer/ralentizar audio) o un pequeño script de actualización que reemplaza archivos y reabre la app; "
+            "es breve y se cierra sola. La app intenta evitar esas ventanas (<i>CREATE_NO_WINDOW</i>).</p>"
+            "<p><b>Cómo funciona</b>: elegir archivo → configurar → transcribir → revisar → exportar.</p>"
+        )
+        lbl = QLabel(text); lbl.setWordWrap(True); lbl.setTextFormat(Qt.RichText); lay.addWidget(lbl)
+        dlg.exec()
+
+    def _show_hardware_dialog(self, first_run: bool = False) -> None:
+        from html import escape
+
+        from PySide6.QtWidgets import QDialog, QLabel, QPushButton, QVBoxLayout
+
+        hw = self.hw
+        rec = self.hw_rec
+        vk = hw.get("vulkan") or {}
+        vk_names = list(vk.get("vulkan_names") or [])
+        vk_names_txt = escape(", ".join(map(str, vk_names[:3]))) if vk_names else "No detectada"
+        vk_amd_intel = bool(vk.get("amd") or vk.get("intel") or vk.get("radeon") or vk.get("os_amd") or vk.get("os_intel"))
+        try:
+            from core.transcriber_vulkan import find_ggml_model, find_whisper_cli
+            vk_engine = bool(find_whisper_cli() and find_ggml_model())
+        except Exception:
+            vk_engine = False
+        vk_ready = vulkan_backend_ready()
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Mi equipo")
+        dlg.resize(500, 430)
+        lay = QVBoxLayout(dlg)
+
+        lines = ["<h3>Tu equipo</h3>", "<ul>"]
+        lines.append(f"<li><b>Gráfica:</b> {rec['gpu_txt']}</li>")
+        lines.append(f"<li><b>Procesador:</b> {rec['cpu_txt']} ({rec['threads']} hilos)</li>")
+        lines.append(f"<li><b>RAM:</b> {rec['ram_gb']} GB</li>")
+        lines.append(f"<li><b>GPU Vulkan:</b> {vk_names_txt}</li>")
+        lines.append(f"<li><b>AMD Radeon / Intel:</b> {'Sí' if vk_amd_intel else 'No'}</li>")
+        lines.append(f"<li><b>Runtime Vulkan:</b> {'Sí' if vk.get('runtime') else 'No'}</li>")
+        lines.append(f"<li><b>Motor Vulkan + modelo incluidos:</b> {'Sí' if vk_engine else 'No'}</li>")
+        lines.append(f"<li><b>Checkbox Vulkan visible:</b> {'Sí' if vk_ready else 'No'}</li>")
+        lines.append("</ul>")
+        lines.append(f"<p>{rec['summary']}</p>")
+        if vk_ready:
+            lines.append("<p><b>Vulkan está disponible.</b> Prueba el checkbox y mide velocidad/calidad en tu GPU.</p>")
+        for w in rec["warnings"]:
+            lines.append(f"<p style='color:#e05;'><b>{w}</b></p>")
+
+        lbl = QLabel("".join(lines))
+        lbl.setWordWrap(True)
+        lbl.setTextFormat(Qt.RichText)
+        lay.addWidget(lbl)
+
+        btn = QPushButton("Entendido")
+        btn.setMinimumHeight(32)
+        btn.clicked.connect(dlg.accept)
+        lay.addWidget(btn)
+
+        dlg.exec()
+
+    def _uninstall(self) -> None:
+        import sys
+        from PySide6.QtWidgets import QMessageBox
+
+        exe_dir = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else None
+        unins = None
+        if exe_dir:
+            for name in ("unins000.exe", "uninstall.exe"):
+                p = exe_dir / name
+                if p.exists():
+                    unins = p
+                    break
+
+        if not unins:
+            QMessageBox.information(
+                self, "Desinstalar",
+                "No se encontró el desinstalador.\n\n"
+                "Estás usando la versión portátil (no instalada), así que no hay nada que desinstalar.\n"
+                "Para quitarla, borra la carpeta del programa.",
+            )
+            return
+
+        r = QMessageBox.question(
+            self, "Desinstalar",
+            "¿Seguro que quieres desinstalar la aplicación?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if r != QMessageBox.Yes:
+            return
+
+        import subprocess
+        subprocess.Popen([str(unins)])
+        QApplication.quit()
 
     def _on_update_available(self, info: dict) -> None:
         self._update_info = info

@@ -1,0 +1,29 @@
+SUBTÍTULOS AUTOMÁTICOS AMD — REQUISITOS
+
+BUILD SEPARADA PARA AMD RADEON + VULKAN.
+- NO incluye CUDA NVIDIA.
+- NO incluye instalador solo CPU.
+- NO permite fallback CPU/CUDA en transcripción.
+- Sí usa CPU para FFmpeg, Python, postproceso + forced alignment. La aceleración GPU por Vulkan aplica a transcripción Whisper, no a stable-ts alignment.
+- Si piden "no CPU en absoluto", esta build no lo cumple; hace falta motor DirectML/ROCm/custom Vulkan para alignment.
+
+MÍNIMO
+- Windows 10/11 x64.
+- AMD Radeon con driver reciente + Vulkan. Ej. RX 9060 XT, si driver Vulkan lo soporta.
+- 6 GB VRAM mínimo; 8 GB recomendado.
+- 16 GB RAM recomendado. Si alignment CPU requiere modelo extra, 32 GB reduce presión.
+- Espacio ~5 GB + alignment + output.
+
+COMPONENTES
+- whisper-cli + ggml-vulkan.
+- ggml-large-v3-q5_0.
+- libdl.dll + runtime MinGW + Vulkan runtime del driver.
+- Modelo Faster-Whisper? Esta build requiere `models\faster-whisper-large-v3` para stable-ts alignment; NO se usa para transcripción CPU. Si quieres quitar peso, revisa paquete; actualmente spec lo incluye.
+- stable-ts forced alignment incluido.
+- scene sync con FFmpeg incluido.
+
+CALIDAD
+- `Máxima calidad` en Vulkan = 5 pasadas propias + alignment + scene sync + selección por confianza/acuerdo, sin perfect duration garantizada.
+- No se verificó hardware AMD/Intel real.
+- No se garantiza velocidad CUDA ni CapCut/Premiere.
+- No es DirectML.

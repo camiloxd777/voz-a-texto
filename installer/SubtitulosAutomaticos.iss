@@ -8,7 +8,7 @@
 ;   - Tener el modelo en caché de Hugging Face (ruta en ModelSource abajo)
 
 #define MyAppName "Subtitulos Automaticos"
-#define MyAppVersion "1.5.0"
+#define MyAppVersion "1.7.0"
 #define MyAppPublisher "masku"
 #define MyAppExeName "subtitulos.exe"
 
@@ -33,8 +33,8 @@ DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 ; Instalar solo para el usuario actual (sin opción "para todos los usuarios")
 PrivilegesRequired=lowest
-; Aviso: se instalará el modelo de IA (~3 GB) y la razón
-InfoBeforeFile={#ProjectDir}\installer\modelo_ia_aviso.txt
+; Aviso con requisitos y la razón del modelo (~3 GB)
+InfoBeforeFile={#ProjectDir}\installer\requisitos.txt
 ; Salida del instalador
 OutputDir={#ProjectDir}\installer_output
 OutputBaseFilename=SubtitulosAutomaticos_Setup
@@ -51,12 +51,25 @@ UninstallDisplayIcon={app}\{#MyAppExeName}
 [Languages]
 Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
 
+[Types]
+Name: "full"; Description: "Con NVIDIA (GPU) — recomendado"
+Name: "cpu"; Description: "Solo CPU"
+Name: "vulkan"; Description: "Con AMD Radeon / Intel (Vulkan)"
+
+[Components]
+Name: "gpu"; Description: "Aceleración NVIDIA (CUDA) — ~1.3 GB"; Types: full
+Name: "vulkan"; Description: "Aceleración AMD Radeon / Intel (Vulkan) — ~1 GB"; Types: vulkan
+
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-; App completa (exe + _internal con Python, librerías, CUDA, ffmpeg, etc.)
-Source: "{#ProjectDir}\dist\subtitulos\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; App completa (exe + _internal con Python, librerías, ffmpeg, etc.), sin CUDA ni Vulkan-Radeon
+Source: "{#ProjectDir}\dist\subtitulos\*"; DestDir: "{app}"; Excludes: "_internal\nvidia\*,_internal\whisper\*"; Flags: ignoreversion recursesubdirs createallsubdirs
+; Aceleración NVIDIA (CUDA/cuBLAS) — solo si se elige el tipo "full"
+Source: "{#ProjectDir}\dist\subtitulos\_internal\nvidia\*"; DestDir: "{app}\_internal\nvidia"; Components: gpu; Flags: ignoreversion recursesubdirs createallsubdirs
+; whisper.cpp + Vulkan + modelo (Radeon/Intel) — solo si se elige el tipo "vulkan"
+Source: "{#ProjectDir}\dist\subtitulos\_internal\whisper\*"; DestDir: "{app}\_internal\whisper"; Components: vulkan; Flags: ignoreversion recursesubdirs createallsubdirs
 ; Modelo de IA Whisper large-v3 (~3 GB) para transcripción local sin internet
 Source: "{#ModelSource}\*"; DestDir: "{app}\models\faster-whisper-large-v3"; Flags: ignoreversion recursesubdirs createallsubdirs
 

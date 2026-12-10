@@ -6,10 +6,17 @@ Convierte las palabras con marcas de tiempo (de la transcripción) en "cues"
 - máximo de caracteres por línea,
 - pausa máxima dentro de una línea (para cortar en silencios),
 - duración mínima y máxima por línea.
+
+Agrupado inteligente (sin romper nada de lo anterior):
+- no parte números entre subtítulos,
+- corta tras fin de frase (. ! ?),
+- evita terminar un subtítulo con palabra "colgante"
+  (conjunción, preposición o artículo).
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 from .transcriber import Word
@@ -23,6 +30,8 @@ class SubtitleCue:
     start: float
     end: float
     text: str
+    confidence: float = 1.0   # confianza mínima de palabra (0..1)
+    cps: float = 0.0          # velocidad de lectura (caracteres/seg)
 
 
 @dataclass
@@ -52,6 +61,7 @@ class SubtitleTrack:
                         start=cue.start + j * per,
                         end=cue.start + (j + 1) * per,
                         text=p,
+                        probability=cue.confidence,
                     )
                 )
         return words
@@ -85,6 +95,120 @@ def words_from_segments(segments) -> list[Word]:
     return words
 
 
+# --- Agrupado inteligente -------------------------------------------------
+
+# Conjunciones coordinantes: no deben quedar al final; se corta antes de ellas.
+_COORD = {"y", "e", "o", "u", "ni", "pero", "sino", "mas", "aunque", "pues"}
+# Conjunciones (incl. subordinantes).
+_CONJUNCTIONS = _COORD | {
+    "que", "si", "cuando", "como", "donde", "quien", "cual",
+    "porque", "mientras", "asi", "así",
+}
+# Preposiciones.
+_PREPOSITIONS = {
+    "a", "ante", "bajo", "cabe", "con", "contra", "de", "desde", "en",
+    "entre", "hacia", "hasta", "para", "por", "segun", "según", "sin",
+    "so", "sobre", "tras", "al", "del",
+}
+# Artículos y determinantes.
+_ARTICLES = {
+    "el", "la", "los", "las", "un", "una", "unos", "unas", "lo",
+    "mi", "tu", "su", "mis", "tus", "sus", "este", "esta", "estos", "estas",
+    "ese", "esa", "esos", "esas", "aquel", "aquella",
+}
+# Pronombres/clíticos que no deben quedar colgados al final (van con su verbo).
+_CLITICS = {"te", "me", "se", "nos", "le", "les", "lo", "la", "los", "las", "le", "os"}
+# Palabras que no deben quedar colgadas al final de un subtítulo.
+_DANGLING = _CONJUNCTIONS | _PREPOSITIONS | _ARTICLES | _CLITICS
+
+_SENT_END = (".", "!", "?", "…", "。", "！", "？")
+_NUM_RE = re.compile(r"^\d+$")
+_NUM_CONT_RE = re.compile(r"^[.,]\d+")       # .437 / ,437
+_NUM_TRAIL_RE = re.compile(r"^\d+\.$")       # 3.
+_TRAIL_PUNCT_RE = re.compile(r"[.,;:!?…\"'\)\]]+$")
+
+
+def _norm(text: str) -> str:
+    """Minúsculas sin puntuación al final para comparar palabras."""
+    return _TRAIL_PUNCT_RE.sub("", text.strip()).lower()
+
+
+def _ends_sentence(token: str) -> bool:
+    s = token.strip()
+    if not s:
+        return False
+    if not s.endswith(_SENT_END):
+        return False
+    # No tratar punto de número decimal interno como fin de frase.
+    if re.search(r"\d\.\d", s):
+        return False
+    return True
+
+
+def _rejoin_numbers(words: list[Word]) -> list[Word]:
+    """Une piezas de un número que Whisper haya separado (3 + .437 -> 3.437)."""
+    out: list[Word] = []
+    i = 0
+    n = len(words)
+    while i < n:
+        w = words[i]
+        t = w.text.strip()
+        if _NUM_RE.match(t) and i + 1 < n:
+            nxt = words[i + 1].text.strip()
+            if _NUM_CONT_RE.match(nxt):
+                merged = Word(start=w.start, end=words[i + 1].end, text=t + nxt,
+                              probability=min(w.probability, words[i + 1].probability))
+                out.append(merged)
+                i += 2
+                continue
+        if _NUM_TRAIL_RE.match(t) and i + 1 < n and _NUM_RE.match(words[i + 1].text.strip()):
+            merged = Word(start=w.start, end=words[i + 1].end,
+                          text=t + words[i + 1].text.strip(),
+                          probability=min(w.probability, words[i + 1].probability))
+            out.append(merged)
+            i += 2
+            continue
+        out.append(Word(start=w.start, end=w.end, text=t, probability=w.probability))
+        i += 1
+    return out
+
+
+def _cue_chars(word_list: list[Word]) -> int:
+    if not word_list:
+        return 0
+    return sum(len(w.text) for w in word_list) + max(0, len(word_list) - 1)
+
+
+def _rebalance_boundaries(
+    word_cues: list[list[Word]], max_words: int, max_chars: int
+) -> list[list[Word]]:
+    """Evita terminar un subtítulo con palabra colgante (additive, conservador)."""
+    out = [list(c) for c in word_cues if c]
+    i = 1
+    while i < len(out):
+        prev = out[i - 1]
+        cur = out[i]
+        # mover último de prev al inicio de cur si prev termina con colgante
+        if (
+            len(prev) >= 2
+            and len(cur) + 1 <= max_words
+            and _norm(prev[-1].text) in _DANGLING
+        ):
+            word = prev.pop()
+            cur.insert(0, word)
+            if _cue_chars(cur) > max_chars:
+                # deshacer si se pasa de caracteres
+                cur.pop(0)
+                prev.append(word)
+                i += 1
+            # si se movió, re-verificar el mismo índice (por si queda otra colgante)
+        else:
+            i += 1
+        # limpiar vacíos
+        out = [c for c in out if c]
+    return [c for c in out if c]
+
+
 def build_cues(
     words: list[Word],
     max_words: int = 3,
@@ -110,20 +234,21 @@ def build_cues(
     if not words:
         return []
 
-    cues: list[SubtitleCue] = []
+    # Números intactos + palabras limpias.
+    atomic = _rejoin_numbers([w for w in words if w.text.strip()])
+
+    word_cues: list[list[Word]] = []
     current: list[Word] = []
 
     def flush() -> None:
         nonlocal current
         if not current:
             return
-        cues.append(_make_cue(current, min_duration, max_lines, end_padding=end_padding))
+        word_cues.append(current)
         current = []
 
-    for w in words:
+    for w in atomic:
         text = w.text.strip()
-        if not text:
-            continue
 
         # 1) Máximo de palabras por cue (estilo guion).
         if current and len(current) >= max_words:
@@ -143,9 +268,32 @@ def build_cues(
             if char_count > max_chars:
                 flush()
 
+        # 5) No dejar una conjunción coordinante "colgando": cortar ANTES de
+        #    ella (queda al inicio del siguiente subtítulo, no al final de este).
+        if current and _norm(text) in _COORD:
+            flush()
+
+        # 5b) No separar clítico + verbo: cortar ANTES del clítico
+        #     (porque te ayuda -> porque | te ayuda).
+        if current and _norm(text) in _CLITICS:
+            flush()
+
         current.append(w)
 
+        # 6) Fin de frase -> cortar el cue (límite natural, no rompe límites previos).
+        if _ends_sentence(text):
+            flush()
+
     flush()
+
+    # Agrupado inteligente: no terminar con palabra colgante.
+    word_cues = _rebalance_boundaries(word_cues, max_words, max_chars)
+
+    cues: list[SubtitleCue] = [
+        _make_cue(wc, min_duration, max_lines, end_padding=end_padding)
+        for wc in word_cues
+        if wc
+    ]
 
     # Rellenar huecos: que cada subtítulo termine donde empieza el siguiente,
     # para que no queden espacios vacíos en pantalla entre frases.
@@ -167,6 +315,12 @@ def _make_cue(
     if end - start < min_duration:
         end = start + min_duration
 
+    text = _format_cue_text(words, max_lines)
+    confidence = min((w.probability for w in words), default=1.0)
+    n_chars = len(text.replace("\n", " "))
+    duration = max(end - start, 1e-6)
+    cps = n_chars / duration
+
     return SubtitleCue(
-        index=0, start=start, end=end, text=_format_cue_text(words, max_lines)
+        index=0, start=start, end=end, text=text, confidence=confidence, cps=cps
     )

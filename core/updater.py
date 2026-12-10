@@ -106,15 +106,28 @@ def check_for_update(timeout: int = 10) -> dict | None:
     if not is_newer(tag, APP_VERSION):
         return None
 
+    build_variant = os.environ.get("SUBTITULOS_BUILD", "original").lower()
+    if build_variant == "cuda":
+        update_zip_name = "app-update-cuda.zip"
+        update_sha_name = "app-update-cuda.zip.sha256"
+    elif build_variant == "amd":
+        update_zip_name = "app-update-amd.zip"
+        update_sha_name = "app-update-amd.zip.sha256"
+    else:
+        update_zip_name = "app-update.zip"
+        update_sha_name = "app-update.zip.sha256"
+
     assets = release.get("assets", []) or []
     zip_asset = None
     sha_asset = None
     info_asset = None
     for a in assets:
         name = str(a.get("name", "")).lower()
-        if name == "app-update.zip":
+        if name == update_zip_name:
             zip_asset = a
-        elif name in ("app-update.zip.sha256", "app-update.sha256"):
+        elif name == update_sha_name or (
+            build_variant == "original" and name in ("app-update.zip.sha256", "app-update.sha256")
+        ):
             sha_asset = a
         elif name == "version.json":
             info_asset = a

@@ -1,0 +1,27 @@
+SUBTÍTULOS AUTOMÁTICOS CUDA — REQUISITOS
+
+BUILD SEPARADA PARA NVIDIA + CUDA.
+- NO incluye motor Vulkan AMD.
+- NO incluye instalador solo CPU.
+- NO permite fallback CPU en la app.
+- Sí usa CPU para FFmpeg, Python, postproceso y forced alignment si hace falta.
+
+MÍNIMO
+- Windows 10/11 x64.
+- NVIDIA con driver compatible + CUDA 12 runtime incluido.
+- 6 GB VRAM mínimo; 8 GB recomendado. Ej. RTX 5060 8 GB.
+- 8 GB RAM mínimo; 16 GB recomendado.
+- Espacio ~5.3 GB + extras + modelos + output.
+
+COMPONENTES
+- Whisper faster-whisper large-v3 incluido (~3 GB).
+- CUDA/cuBLAS/cudart incluidos.
+- stable-ts forced alignment incluido.
+- Modelos de alineación: revisar paquete/cache; no se inventa cobertura por idioma.
+- scene sync con FFmpeg incluido.
+- Español + Coreano + idiomas de la app dependen de modelo Whisper + paquetes traducción + modelos alignment.
+
+MÁXIMA CALIDAD
+- 5 pasadas + audio ralentizado + forced alignment + scene sync.
+- Más lento. Si falta VRAM, usa calidad inferior en otra build CPU/Vulkan, no esta.
+- No se garantiza perfect duration ni igualdad CapCut/Premiere.

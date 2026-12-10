@@ -17,6 +17,13 @@ from pathlib import Path
 import imageio_ffmpeg
 
 
+def _no_window_kwargs() -> dict:
+    """Evita ventanas CMD emergentes en Windows."""
+    if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        return {"creationflags": subprocess.CREATE_NO_WINDOW}
+    return {}
+
+
 def get_ffmpeg_exe() -> str:
     """Devuelve la ruta al binario de ffmpeg.
 
@@ -74,6 +81,7 @@ def extract_audio_for_transcription(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        **_no_window_kwargs(),
     )
     if proc.returncode != 0:
         raise RuntimeError(
@@ -115,7 +123,7 @@ def slow_audio(
         str(out_path),
     ]
 
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **_no_window_kwargs())
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg falló al ralentizar el audio:\n{proc.stderr[-2000:]}")
     if not out_path.exists():

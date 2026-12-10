@@ -1,0 +1,32 @@
+REQUISITOS Y AVISO IMPORTANTE
+
+Este instalador incluye el modelo de IA "Whisper large-v3" (aprox. 3 GB).
+Funciona de forma LOCAL: tu audio no se envía a internet.
+
+REQUISITOS MÍNIMOS Y RECOMENDADOS
+
+Para NVIDIA (GPU):
+  - VRAM: 6 GB mínimo · 8 GB o más recomendado.
+    Ejemplos: GTX 1060 6GB, RTX 2060 6GB, RTX 3060/3060 Ti, RTX 2070/2080.
+  - RAM: 8 GB mínimo · 16 GB recomendado.
+
+Para CPU (Intel o AMD):
+  - Núcleos: 4 núcleos/8 hilos mínimo · 6/12 recomendado · 8/16 ideal.
+  - RAM: 16 GB mínimo recomendado · 32 GB ideal.
+  - Es más lento que la GPU (puede tardar 5-15 veces más).
+
+Para AMD Radeon / Intel (GPU) — opción Vulkan (NO es DirectML):
+  - GPU con driver **Vulkan** compatible (Radeon moderna / Intel Arc / integrada reciente).
+  - VRAM: 6 GB mínimo · 8 GB recomendado.
+  - Requiere los componentes Vulkan del instalador.
+  - SIN PRUEBA EN HARDWARE RADEON/INTEL; puede fallar o ser más lento que CPU en tu equipo.
+
+AVISO AL ELEGIR GPU O CPU:
+
+SI TU NVIDIA TIENE MENOS DE 6 GB DE VRAM, ELIGE "SOLO CPU", O LA APP PUEDE
+IR MUY LENTA O FALLAR CON EL MODELO GRANDE.
+
+SI NO TIENES NVIDIA (AMD RADEON O INTEL), LA APP USARÁ CPU AUTOMÁTICAMENTE.
+ELIGE "SOLO CPU" EN EL SIGUIENTE PASO PARA AHORRAR ESPACIO EN DISCO.
+
+Haz clic en "Siguiente" para continuar.

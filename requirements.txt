@@ -3,3 +3,4 @@ imageio-ffmpeg>=0.4.9
 numpy>=1.26
 PySide6>=6.6
 argostranslate>=1.9
+stable-ts>=2.19.1

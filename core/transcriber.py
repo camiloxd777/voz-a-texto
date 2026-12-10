@@ -158,6 +158,7 @@ class Word:
     start: float
     end: float
     text: str
+    probability: float = 1.0
 
 
 @dataclass
@@ -244,12 +245,14 @@ class Transcriber:
         progress_cb=None,
         condition_on_previous_text: bool = True,
         initial_prompt: str | None = None,
+        cancel_check=None,
     ) -> tuple[list[Segment], dict]:
         """Transcribe `audio_path` y devuelve (segmentos, info).
 
         `task`: "transcribe" (idioma original) o "translate" (traducir a inglés).
         `progress_cb`: callback opcional (current_seconds, total_seconds) por segmento.
         `initial_prompt`: texto opcional que orienta el estilo/vocabulario.
+        `cancel_check`: callable que devuelve True para detener.
         `info` contiene language, language_probability, duration, etc.
         """
         segments_iter, info = self._model.transcribe(
@@ -269,8 +272,15 @@ class Transcriber:
 
         segments: list[Segment] = []
         for seg in segments_iter:
+            if _cancel_requested(cancel_check):
+                break
             words = [
-                Word(start=w.start, end=w.end, text=w.word.strip())
+                Word(
+                    start=w.start,
+                    end=w.end,
+                    text=w.word.strip(),
+                    probability=float(getattr(w, "probability", 1.0) or 0.0),
+                )
                 for w in (seg.words or [])
                 if w.word.strip()
             ]
@@ -307,6 +317,7 @@ class Transcriber:
         temperature: float | list[float] = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0),
         progress_cb=None,
         initial_prompt: str | None = None,
+        cancel_check=None,
     ) -> tuple[list[Segment], dict]:
         """Transcribe con varias pasadas y elige el mejor resultado por confianza.
 
@@ -339,7 +350,12 @@ class Transcriber:
         base_info: dict | None = None
 
         try:
+            if _cancel_requested(cancel_check):
+                return [], {}
+
             for i, (_name, factor, vad, cond) in enumerate(specs):
+                if _cancel_requested(cancel_check):
+                    break
                 audio = audio_path
                 if factor != 1.0:
                     audio = slow_audio(audio_path, factor, work_dir=temp_dir)
@@ -367,7 +383,11 @@ class Transcriber:
                     condition_on_previous_text=cond,
                     progress_cb=make_pb(i),
                     initial_prompt=initial_prompt,
+                    cancel_check=cancel_check,
                 )
+
+                if _cancel_requested(cancel_check):
+                    break
 
                 if factor != 1.0:
                     segs = [_rescale_segment(s, factor) for s in segs]
@@ -379,6 +399,9 @@ class Transcriber:
                 if segs and score > best_score:
                     best_score = score
                     best_segments = segs
+
+            if _cancel_requested(cancel_check):
+                return [], base_info or {}
 
             if progress_cb:
                 try:
@@ -394,13 +417,22 @@ class Transcriber:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
 
+def _cancel_requested(cancel_check=None) -> bool:
+    if not cancel_check:
+        return False
+    try:
+        return bool(cancel_check())
+    except Exception:
+        return False
+
+
 def _rescale_segment(seg: Segment, factor: float) -> Segment:
     return Segment(
         start=seg.start * factor,
         end=seg.end * factor,
         text=seg.text,
         words=[
-            Word(start=w.start * factor, end=w.end * factor, text=w.text)
+            Word(start=w.start * factor, end=w.end * factor, text=w.text, probability=w.probability)
             for w in seg.words
         ],
         avg_logprob=seg.avg_logprob,

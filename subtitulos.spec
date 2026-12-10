@@ -34,12 +34,21 @@ ffmpeg_binaries = [(str(ffmpeg_exe), ".")] if ffmpeg_exe else []
 # Icono de la app.
 icon_file = Path(r"D:\subtitulos\assets\app_icon.ico")
 
+# whisper.cpp + Vulkan (backend Radeon/Intel opcional) + modelo GGML.
+wdir = Path(r"D:\subtitulos\whisper")
+whisper_datas = []
+if wdir.is_dir():
+    for f in wdir.rglob("*"):
+        if f.is_file():
+            rel = f.relative_to(wdir)
+            whisper_datas.append((str(f), str(Path("whisper") / rel.parent)))
+
 a = Analysis(
     ["gui.py"],
     pathex=[],
     binaries=fw_binaries + argos_binaries + cuda_binaries + ffmpeg_binaries,
-    datas=fw_datas + argos_datas + ([(str(icon_file), ".")] if icon_file.exists() else []),
-    hiddenimports=fw_hidden + argos_hidden + ["ctranslate2", "imageio_ffmpeg", "av"],
+    datas=fw_datas + argos_datas + whisper_datas + ([(str(icon_file), ".")] if icon_file.exists() else []),
+    hiddenimports=fw_hidden + argos_hidden + ["ctranslate2", "imageio_ffmpeg", "av", "psutil"],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -74,10 +75,16 @@ class ReviewDialog(QDialog):
         self.resize(920, 620)
 
         self._cues: list[SubtitleCue] = [
-            SubtitleCue(index=c.index, start=c.start, end=c.end, text=c.text) for c in cues
+            SubtitleCue(
+                index=c.index, start=c.start, end=c.end, text=c.text,
+                confidence=getattr(c, "confidence", 1.0),
+                cps=getattr(c, "cps", 0.0),
+            ) for c in cues
         ]
         self._info = info
         self._loading = False
+        self._undo_stack: list = []
+        self._redo_stack: list = []
 
         self._build_ui()
         self._populate_table()
@@ -98,12 +105,14 @@ class ReviewDialog(QDialog):
         root.addWidget(hint)
 
         # Tabla editable
-        self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["#", "Inicio", "Fin", "Texto"])
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(["#", "Inicio", "Fin", "Texto", "⚠ Duda", "CPS"])
         self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
         self.table.setColumnWidth(0, 45)
         self.table.setColumnWidth(1, 110)
         self.table.setColumnWidth(2, 110)
+        self.table.setColumnWidth(4, 55)
+        self.table.setColumnWidth(5, 55)
         self.table.itemChanged.connect(self._on_item_changed)
         root.addWidget(self.table, 1)
 
@@ -123,8 +132,25 @@ class ReviewDialog(QDialog):
         fmt_row.addStretch(1)
         root.addLayout(fmt_row)
 
+        # Buscar / reemplazar + saltar a duda
+        fr_row = QHBoxLayout()
+        self.find_edit = QLineEdit(); self.find_edit.setPlaceholderText("Buscar..."); self.find_edit.setMaximumWidth(140)
+        self.replace_edit = QLineEdit(); self.replace_edit.setPlaceholderText("Reemplazar por..."); self.replace_edit.setMaximumWidth(140)
+        self.replace_btn = QPushButton("Reemplazar todo"); self.replace_btn.clicked.connect(self._find_replace)
+        self.jump_doubt_btn = QPushButton("⚠ Siguiente duda"); self.jump_doubt_btn.clicked.connect(self._jump_next_doubt)
+        fr_row.addWidget(self.find_edit); fr_row.addWidget(self.replace_edit); fr_row.addWidget(self.replace_btn); fr_row.addWidget(self.jump_doubt_btn); fr_row.addStretch(1)
+        root.addLayout(fr_row)
+
         # Botones finales
         btn_row = QHBoxLayout()
+        self.undo_btn = QPushButton("↶ Deshacer")
+        self.undo_btn.setShortcut("Ctrl+Z")
+        self.undo_btn.clicked.connect(self._undo)
+        btn_row.addWidget(self.undo_btn)
+        self.redo_btn = QPushButton("↷ Rehacer")
+        self.redo_btn.setShortcut("Ctrl+Y")
+        self.redo_btn.clicked.connect(self._redo)
+        btn_row.addWidget(self.redo_btn)
         btn_row.addStretch(1)
 
         self.cancel_btn = QPushButton("Cancelar")
@@ -151,7 +177,71 @@ class ReviewDialog(QDialog):
             self.table.setItem(i, 1, QTableWidgetItem(fmt_time(cue.start)))
             self.table.setItem(i, 2, QTableWidgetItem(fmt_time(cue.end)))
             self.table.setItem(i, 3, QTableWidgetItem(cue.text))
+            # "duda": confianza baja -> marca; CPS: velocidad de lectura alta -> aviso
+            dubious = cue.confidence < 0.5
+            fast = cue.cps > 21.0
+            flag = QTableWidgetItem("⚠" if dubious else "")
+            flag.setFlags(flag.flags() & ~Qt.ItemIsEditable)
+            self.table.setItem(i, 4, flag)
+            cps_item = QTableWidgetItem(f"{cue.cps:.0f}" + ("!" if fast else ""))
+            cps_item.setFlags(cps_item.flags() & ~Qt.ItemIsEditable)
+            self.table.setItem(i, 5, cps_item)
         self._loading = False
+
+    def _snapshot(self) -> list:
+        return [(c.index, c.start, c.end, c.text, c.confidence, c.cps) for c in self._cues]
+
+    def _restore(self, snap: list) -> None:
+        self._loading = True
+        self.table.blockSignals(True)
+        self._cues = [
+            SubtitleCue(index=i, start=s, end=e, text=t, confidence=conf, cps=cps)
+            for (i, s, e, t, conf, cps) in snap
+        ]
+        self._populate_table()
+        self.table.blockSignals(False)
+        self._loading = False
+
+    def _undo(self) -> None:
+        if not self._undo_stack:
+            return
+        self._redo_stack.append(self._snapshot())
+        snap = self._undo_stack.pop()
+        self._restore(snap)
+
+    def _redo(self) -> None:
+        if not self._redo_stack:
+            return
+        self._undo_stack.append(self._snapshot())
+        snap = self._redo_stack.pop()
+        self._restore(snap)
+
+    def _find_replace(self) -> None:
+        find = self.find_edit.text()
+        rep = self.replace_edit.text()
+        if not find:
+            return
+        self._undo_stack.append(self._snapshot())
+        self._redo_stack.clear()
+        for c in self._cues:
+            if find in c.text:
+                c.text = c.text.replace(find, rep)
+        self._populate_table()
+
+    def _jump_next_doubt(self) -> None:
+        n = len(self._cues)
+        if n == 0:
+            return
+        cur = self.table.currentRow()
+        start = (cur + 1) % n
+        for k in range(n):
+            i = (start + k) % n
+            if self._cues[i].confidence < 0.5:
+                item = self.table.item(i, 3)
+                self.table.setCurrentCell(i, 3)
+                if item:
+                    self.table.scrollToItem(item)
+                return
 
     def _on_item_changed(self, item: QTableWidgetItem) -> None:
         if self._loading:
@@ -162,15 +252,20 @@ class ReviewDialog(QDialog):
             return
         cue = self._cues[row]
 
+        self._undo_stack.append(self._snapshot())
+        self._redo_stack.clear()
+
         if col == 1:
             try:
                 cue.start = parse_time(item.text())
             except ValueError:
+                self._undo_stack.pop()
                 self._revert(item, fmt_time(cue.start))
         elif col == 2:
             try:
                 cue.end = parse_time(item.text())
             except ValueError:
+                self._undo_stack.pop()
                 self._revert(item, fmt_time(cue.end))
         elif col == 3:
             cue.text = item.text().strip()
@@ -182,6 +277,8 @@ class ReviewDialog(QDialog):
 
     # ------------------------------------------------------------------
     def _apply_text_formatting(self) -> None:
+        self._undo_stack.append(self._snapshot())
+        self._redo_stack.clear()
         case_mode = {
             "Texto normal": "normal",
             "todo minúsculas": "lower",
